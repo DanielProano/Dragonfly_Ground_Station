@@ -19,6 +19,7 @@ typedef struct {
 int transport_connect(TRANSPORT *transport, const char *host, uint16_t port);
 int transport_send(TRANSPORT *transport, const uint8_t *data, size_t data_size);
 int transport_recv_exact(TRANSPORT *transport, uint8_t *buffer, size_t buffer_size);
+int transport_drain(TRANSPORT *transport);
 int transport_close(TRANSPORT *transport);
 
 #endif

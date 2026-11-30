@@ -6,19 +6,36 @@
 #include "protocol_codec.h"
 #include "transport.h"
 
+#include <errno.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define WAIT_MAX_ATTEMPTS 5
 #define BOOTLOADER_CHUNK_MAX_RETRIES 3
 #define WIRE_BUF_MAX (5 + PAYLOAD_MAX_SIZE + 2)
 #define MOTOR_RESEND_INTERVAL_US 100000
+#define RC_RAW_MIN 172
+#define RC_RAW_MID 992
+#define RC_RAW_MAX 1811
+#define RC_CH_THROTTLE 2
+#define CONSOLE_REPLY_TIMEOUT_MS 1000
 
 static TRANSPORT g_transport;
 static uint8_t g_next_sequence = 0;
 static volatile sig_atomic_t g_watch_stop = 0;
+static pthread_mutex_t g_send_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_reply_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_reply_ready = PTHREAD_COND_INITIALIZER;
+static bool g_reply_valid = false;
+static uint8_t g_reply_message_id;
+static uint8_t g_reply_sequence;
+static uint8_t g_reply_error;
+static volatile bool g_link_lost = false;
 
 static void handle_sigint(int signum) {
     (void)signum;
@@ -272,6 +289,134 @@ CMD_RESULT cmd_disarm(int *err_details) {
     return cmd_set_flight_state(FLIGHT_DISARMED, err_details);
 }
 
+static CMD_RESULT send_locked(
+    uint8_t message_id,
+    uint8_t payload_len,
+    const void *payload,
+    uint8_t *out_sequence,
+    int *err_details
+) {
+    pthread_mutex_lock(&g_send_lock);
+
+    uint8_t sequence = g_next_sequence++;
+    CMD_RESULT rc = send_frame(message_id, sequence, payload_len, payload, err_details);
+
+    pthread_mutex_unlock(&g_send_lock);
+
+    if (out_sequence) *out_sequence = sequence;
+    return rc;
+}
+
+CMD_RESULT cmd_send_disarm(int *err_details) {
+    flight_state_payload payload;
+    payload.state = (uint8_t)FLIGHT_DISARMED;
+    return send_locked(MSG_FLIGHT_STATE, sizeof(payload), &payload, NULL, err_details);
+}
+
+static void *console_reader(void *arg) {
+    (void)arg;
+
+    for (;;) {
+        uint8_t msg_id, seq, payload_len;
+        uint8_t payload[PAYLOAD_MAX_SIZE];
+        int err = 0;
+
+        CMD_RESULT rc = recv_frame(&msg_id, &seq, payload, &payload_len, &err);
+        if (rc == CMD_ERR_NO_RESPONSE) {
+            continue;
+        }
+
+        if (rc == CMD_ERR_TRANSPORT) {
+            if (err == TRANSPORT_ERR_CLOSED || err == TRANSPORT_ERR_SOCKET) {
+                g_link_lost = true;
+                return NULL;
+            }
+            continue;
+        }
+
+        if (msg_id != MSG_ACK && msg_id != MSG_NACK) {
+            continue;
+        }
+
+        pthread_mutex_lock(&g_reply_lock);
+        g_reply_valid = true;
+        g_reply_message_id = msg_id;
+        if (msg_id == MSG_ACK) {
+            ack_payload ack;
+            memcpy(&ack, payload, sizeof(ack));
+            g_reply_sequence = ack.ack_seq;
+            g_reply_error = 0;
+        } else {
+            nack_payload nack;
+            memcpy(&nack, payload, sizeof(nack));
+            g_reply_sequence = nack.nacked_seq;
+            g_reply_error = nack.error;
+        }
+        pthread_cond_broadcast(&g_reply_ready);
+        pthread_mutex_unlock(&g_reply_lock);
+    }
+}
+
+CMD_RESULT cmd_console_start(int *err_details) {
+    pthread_t reader;
+
+    if (pthread_create(&reader, NULL, console_reader, NULL) != 0) {
+        if (err_details) *err_details = TRANSPORT_ERR_SOCKET;
+        return CMD_ERR_TRANSPORT;
+    }
+
+    pthread_detach(reader);
+    return CMD_OK;
+}
+
+int cmd_console_link_lost(void) {
+    return g_link_lost;
+}
+
+CMD_RESULT cmd_console_set_flight_state(flight_state state, int *err_details) {
+    flight_state_payload payload;
+    payload.state = (uint8_t)state;
+    uint8_t sequence;
+
+    pthread_mutex_lock(&g_reply_lock);
+    g_reply_valid = false;
+    pthread_mutex_unlock(&g_reply_lock);
+
+    CMD_RESULT rc = send_locked(MSG_FLIGHT_STATE, sizeof(payload), &payload, &sequence, err_details);
+    if (rc != CMD_OK) {
+        return rc;
+    }
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += CONSOLE_REPLY_TIMEOUT_MS / 1000;
+    deadline.tv_nsec += (long)(CONSOLE_REPLY_TIMEOUT_MS % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&g_reply_lock);
+    while (!(g_reply_valid && g_reply_sequence == sequence)) {
+        if (pthread_cond_timedwait(&g_reply_ready, &g_reply_lock, &deadline) == ETIMEDOUT) {
+            pthread_mutex_unlock(&g_reply_lock);
+            if (err_details) *err_details = TRANSPORT_ERR_TIMEOUT;
+            return CMD_ERR_NO_RESPONSE;
+        }
+    }
+
+    uint8_t reply_id = g_reply_message_id;
+    uint8_t reply_error = g_reply_error;
+    pthread_mutex_unlock(&g_reply_lock);
+
+    if (reply_id == MSG_NACK) {
+        if (err_details) *err_details = reply_error;
+        return CMD_ERR_NACKED;
+    }
+
+    return CMD_OK;
+}
+
 static CMD_RESULT send_bootloader_cmd(bootloader_cmd cmd, uint32_t addr, uint16_t len, int *err_details) {
     bootloader_cmd_payload payload;
     memset(&payload, 0, sizeof(payload));
@@ -420,6 +565,26 @@ CMD_RESULT cmd_run_motors(const uint8_t percent[4], int *err_details) {
     cmd_motor_throttle(stopped, &stop_err);
 
     return rc;
+}
+
+int cmd_interrupted(void) {
+    return g_watch_stop;
+}
+
+CMD_RESULT cmd_send_rc_throttle(uint8_t percent, int *err_details) {
+    rc_channels_payload payload;
+
+    if (percent > 100) {
+        percent = 100;
+    }
+
+    for (size_t i = 0; i < sizeof(payload.channels) / sizeof(payload.channels[0]); i++) {
+        payload.channels[i] = RC_RAW_MID;
+    }
+
+    payload.channels[RC_CH_THROTTLE] = (int16_t)(RC_RAW_MIN + ((RC_RAW_MAX - RC_RAW_MIN) * percent) / 100);
+
+    return send_locked(MSG_RC_CHANNELS, sizeof(payload), &payload, NULL, err_details);
 }
 
 CMD_RESULT cmd_watch_imu(imu *imu, int *err_details) {

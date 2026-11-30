@@ -1,4 +1,5 @@
 #include "commands.h"
+#include "console.h"
 #include "protocol.h"
 #include "transport.h"
 
@@ -111,7 +112,9 @@ static void usage(const char *prog)
         "  oled-clear           Clear oled\n"
         "  motor <m1> <m2> <m3> <m4>\n"
         "                       Spin motors at 0-100%% each (capped on the\n"
-        "                       drone) until Ctrl+C, then stop\n",
+        "                       drone) until Ctrl+C, then stop\n"
+        "\nRun with no command for the interactive flight console\n"
+        "(arm, throttle <n>, fly, disarm; Ctrl+C disarms at any time).\n",
         prog);
 }
 
@@ -433,18 +436,17 @@ int main(int argc, char **argv)
         }
     }
 
-    if (optind >= argc) {
-        usage(argv[0]);
-        fprintf(stderr, "Could not connect");
-        return 1;
-    }
+    CmdHandler handler = NULL;
+    const char *cmd = NULL;
 
-    const char *cmd = argv[optind];
-    CmdHandler handler = find_handler(cmd);
-    if (!handler) {
-        fprintf(stderr, "Unknown command: %s\n\n", cmd);
-        usage(argv[0]);
-        return 1;
+    if (optind < argc) {
+        cmd = argv[optind];
+        handler = find_handler(cmd);
+        if (!handler) {
+            fprintf(stderr, "Unknown command: %s\n\n", cmd);
+            usage(argv[0]);
+            return 1;
+        }
     }
 
     printf("Connecting to %s:%u...\n", host, port);
@@ -454,6 +456,10 @@ int main(int argc, char **argv)
     if (rc != CMD_OK) {
         print_error("Error while connecting", rc, err);
         return 1;
+    }
+
+    if (!handler) {
+        return console_run();
     }
 
     rc = handler(argc - optind - 1, argv + optind + 1, &err);

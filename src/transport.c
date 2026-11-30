@@ -167,6 +167,36 @@ int transport_recv_exact(
     return TRANSPORT_OK;
 }
 
+int transport_drain(TRANSPORT *transport) {
+    if (transport == NULL)
+        return TRANSPORT_ERR_INVALID_ARGS;
+    if (transport->socket_fd < 0)
+        return TRANSPORT_ERR_SOCKET;
+
+    uint8_t scratch[512];
+
+    for (;;) {
+        ssize_t n = recv(transport->socket_fd, scratch, sizeof(scratch), MSG_DONTWAIT);
+
+        if (n > 0)
+            continue;
+
+        if (n == 0)
+            return TRANSPORT_ERR_CLOSED;
+
+        if (errno == EINTR)
+            continue;
+
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return TRANSPORT_OK;
+
+        if (errno == ECONNRESET)
+            return TRANSPORT_ERR_CLOSED;
+
+        return TRANSPORT_ERR_SOCKET;
+    }
+}
+
 int transport_close(TRANSPORT *transport) {
     if (transport == NULL)
         return TRANSPORT_ERR_INVALID_ARGS;

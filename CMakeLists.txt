@@ -18,8 +18,13 @@ target_include_directories(dragonfly PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/Dragonfly_Protocol
 )
 
+find_package(Threads REQUIRED)
+
+target_link_libraries(dragonfly PUBLIC Threads::Threads)
+
 add_executable(dragonfly_cli
     src/cli/main.c
+    src/cli/console.c
 )
 
 target_link_libraries(dragonfly_cli PRIVATE dragonfly)
